@@ -735,14 +735,8 @@ def hold_prose(
     ``technical`` the model's stands only when it cites changes with
     structural facts (*structural*), else it is that line too.
     """
-    if not text or not text.strip():
-        return None
-    text = text.strip()
-    fenced = re.fullmatch(r"```(?:markdown|md)?\s*\n(.*?)\n```", text, re.DOTALL)
-    text = (fenced.group(1) if fenced else text).strip()
-    # A briefing opens with its sections: not a JSON blob, not a refusal that
-    # quotes a heading, not a reply with headings and nothing under them.
-    if text[:1] in "{[" or not _filled(text, SHORT_VERSION) or not _filled(text, WHAT_CHANGED):
+    text = _briefing_text(text)
+    if text is None:
         return None
     text = text.replace(" — ", ", ").replace("—", ", ")
     text = _CITATION.sub(lambda m: m.group(0) if m.group(1) in known else "", text)
@@ -751,30 +745,52 @@ def hold_prose(
         parts = [p for p in parts if not _is(p, SHAPE)]
     elif shape is not None and structural is not None:
         parts = [_held_shape(p, shape, structural) if _is(p, SHAPE) else p for p in parts]
-    # One "Might break for you": a second the model wrote is dropped, unchecked.
-    breaks = next((i for i, p in enumerate(parts) if _is(p, MIGHT_BREAK)), None)
-    if breaks is not None:
-        parts = [p for i, p in enumerate(parts) if i == breaks or not _is(p, MIGHT_BREAK)]
-    body = (
-        parts[breaks].split("\n", 1)[1].strip()
-        if breaks is not None and "\n" in parts[breaks]
-        else ""
-    )
-    if breaks is None or not _breaks_hold(body, breaking):
-        body = measured_breaks(breaking, depth)
-    section = f"{MIGHT_BREAK}\n\n{body}"
-    if cov is not None:
-        section += f"\n\n_{coverage_line(cov)}_"
-    if breaks is None:
-        # Before "Keep in mind" when there is one, else last: the sections keep their order.
-        keep = next((i for i, p in enumerate(parts) if _is(p, "## Keep in mind")), len(parts))
-        parts.insert(keep, section)
-        breaks = keep
-    else:
-        parts[breaks] = section
+    section = _held_breaks(parts, breaking, depth, cov)
+    breaks = _place(parts, section)
     if depth == "plain" and shape is not None:
         parts.insert(breaks, f"{SHAPE}\n\n{shape_line(shape)}")
     return "\n\n".join(parts)
+
+
+def _briefing_text(text: str | None) -> str | None:
+    """The reply as briefing markdown, unfenced; ``None`` when it is none: a
+    JSON blob, a refusal that quotes a heading, headings with nothing under them."""
+    text = (text or "").strip()
+    fenced = re.fullmatch(r"```(?:markdown|md)?\s*\n(.*?)\n```", text, re.DOTALL)
+    text = (fenced.group(1) if fenced else text).strip()
+    if not text or text[:1] in "{[":
+        return None
+    return text if _filled(text, SHORT_VERSION) and _filled(text, WHAT_CHANGED) else None
+
+
+def _held_breaks(
+    parts: list[str],
+    breaking: Sequence[Mapping[str, Any]],
+    depth: str,
+    cov: Mapping[str, Any] | None,
+) -> str:
+    """The "Might break for you" section to keep: the model's first one when
+    it agrees with the measured rows, else one written from them; then the
+    coverage line. Any second one the model wrote is dropped from *parts*."""
+    first = next((p for p in parts if _is(p, MIGHT_BREAK)), None)
+    parts[:] = [p for p in parts if p is first or not _is(p, MIGHT_BREAK)]
+    body = first.split("\n", 1)[1].strip() if first and "\n" in first else ""
+    if first is None or not _breaks_hold(body, breaking):
+        body = measured_breaks(breaking, depth)
+    section = f"{MIGHT_BREAK}\n\n{body}"
+    return section + (f"\n\n_{coverage_line(cov)}_" if cov is not None else "")
+
+
+def _place(parts: list[str], section: str) -> int:
+    """Put *section* where the model's "Might break" was, else before "Keep in
+    mind" (or last), so the sections keep their order; returns its index."""
+    at = next((i for i, p in enumerate(parts) if _is(p, MIGHT_BREAK)), None)
+    if at is not None:
+        parts[at] = section
+        return at
+    at = next((i for i, p in enumerate(parts) if _is(p, "## Keep in mind")), len(parts))
+    parts.insert(at, section)
+    return at
 
 
 def _held_shape(section: str, shape: Mapping[str, Any], structural: set[str]) -> str:
