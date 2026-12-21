@@ -547,7 +547,7 @@ def _coverage_lines(coverage: dict) -> list[str]:
             f"The structure of {pending} larger change(s) is not read yet, "
             "so these counts may grow."
         )
-    if failed := coverage.get("structure_failed"):
+    if (failed := coverage.get("structure_failed")) and "api_eligible" not in coverage:
         lines.append(
             f"The structure of {failed} change(s) could not be read, so its facts are unknown."
         )

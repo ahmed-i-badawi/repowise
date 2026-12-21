@@ -312,6 +312,8 @@ class BriefingShape(BaseModel):
     files_added: list[dict[str, Any]]
     dependencies: list[dict[str, Any]]
     links: list[dict[str, Any]]
+    #: Every dependency change in the window; ``dependencies`` lists the first 20.
+    dependencies_total: int = 0
     #: Every new link in the window; ``links`` lists the first 20.
     links_total: int = 0
 
@@ -337,6 +339,8 @@ class BriefingCoverage(BaseModel):
     api_eligible: int = 0
     #: Production changes whose interface comparison ran.
     api_checked: int = 0
+    #: Checked changes with a file parsed on one side only, so not compared.
+    api_partial: int = 0
     #: Every production change was checked, nothing pending or failed.
     complete: bool = False
 

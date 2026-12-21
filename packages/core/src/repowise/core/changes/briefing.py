@@ -116,6 +116,7 @@ Return markdown, at most {words} words, with these sections:
 MIGHT_BREAK = "## Might break for you"
 SHAPE = "## Shape of the code"
 SHORT_VERSION = "## The short version"
+WHAT_CHANGED = "## What is different now"
 NOTHING_BREAKS = "Nothing measured changes a public interface."
 MEASURED, UNCERTAIN = "measured", "uncertain"
 
@@ -299,15 +300,20 @@ def break_rows(facts: WindowFacts, refs: Mapping[str, Any] = {}) -> list[dict[st
 def coverage(facts: WindowFacts) -> dict[str, Any]:
     """How much of the window was measured. ``api_checked`` counts production
     changes whose interface comparison ran: a change read but skipped (over the
-    parse ceiling) or whose read failed was not checked. ``complete`` only when
-    every production change was."""
+    parse ceiling) or whose read failed was not checked. ``api_partial`` counts
+    checked changes with a file parsed on one side only, so not compared.
+    ``complete`` only when every production change was checked in full."""
     cov = facts.coverage
     eligible = [c for c in facts.changes if any(v > 0 for v in c.lines.values())]
-    checked = sum(
-        1
+    ran = [
+        c.shape
         for c in eligible
         if c.shape is not None and not c.shape.failed and c.shape.api is not None
-    )
+    ]
+    checked = len(ran)
+    # ``api_partial`` is set by the structure read once it keeps why a file was
+    # not compared; a shape kept before that reads as compared in full.
+    partial = sum(bool(getattr(s, "api_partial", False)) for s in ran)
     return {
         "changes": cov.changes,
         "structure_read": cov.structure_read,
@@ -316,7 +322,9 @@ def coverage(facts: WindowFacts) -> dict[str, Any]:
         "summaries": cov.summaries,
         "api_eligible": len(eligible),
         "api_checked": checked,
+        "api_partial": partial,
         "complete": checked == len(eligible)
+        and not partial
         and not cov.structure_pending
         and not cov.structure_failed,
     }
@@ -325,10 +333,12 @@ def coverage(facts: WindowFacts) -> dict[str, Any]:
 def _shape(facts: WindowFacts) -> dict[str, Any]:
     files = _fact_rows(facts, "files")
     links = _fact_rows(facts, "links")
+    deps = _fact_rows(facts, "dependencies")
     return {
         "files": {s: sum(r["status"] == s for r in files) for s in ("added", "removed", "renamed")},
         "files_added": [r for r in files if r["status"] == "added"][:FACT_ROWS],
-        "dependencies": _fact_rows(facts, "dependencies")[:FACT_ROWS],
+        "dependencies": deps[:FACT_ROWS],
+        "dependencies_total": len(deps),
         "links": links[:FACT_ROWS],
         "links_total": len(links),
     }
@@ -394,8 +404,9 @@ def cited_refs(
 
 def show_refs(prose: str, refs: Mapping[str, str]) -> str:
     """*prose* with each ``[pr-12]`` citation as its forge ref (``(#12)``), for a
-    surface that prints text; an id without a ref is dropped, never shown raw."""
-    return _CITATION.sub(lambda m: f"({refs[m.group(1)]})" if m.group(1) in refs else "", prose)
+    surface that prints text. A change stored before refs has none: its id
+    stays, so the claim keeps its evidence."""
+    return _CITATION.sub(lambda m: f"({refs.get(m.group(1)) or m.group(1)})", prose)
 
 
 # -- the prose ----------------------------------------------------------------------
@@ -451,7 +462,8 @@ def _fact_text(row: Mapping[str, Any]) -> str:
 #: paths, so any repository's read the same. Ceiling: a project that keeps
 #: such notes under another name is read as an ordinary change.
 _NOTICE = re.compile(
-    r"(^|/)(upgrad\w*|changelog\w*|changes|news|history|release[-_ ]?notes?\w*|migrat\w*|breaking\w*)(\.\w+)?$"
+    r"(^|/)(upgrad\w*|changelog\w*|changes|news|history|release[-_ ]?notes?\w*|migrat\w*|breaking\w*)"
+    r"(\.(md|markdown|rst|txt|adoc))?$"
     r"|(^|/)(migrations|alembic/versions)/",
     re.IGNORECASE,
 )
@@ -620,6 +632,14 @@ def _sections(text: str) -> list[str]:
     return [text[a:b] for a, b in pairwise(bounds) if text[a:b].strip()]
 
 
+def _filled(text: str, heading: str) -> bool:
+    """Whether *text* has a *heading* section with words under it."""
+    for part in _sections(text):
+        if _is(part, heading) and "\n" in part and re.search(r"\w", part.split("\n", 1)[1]):
+            return True
+    return False
+
+
 def _is(section: str, heading: str) -> bool:
     return section.lower().startswith(heading.lower())
 
@@ -634,6 +654,8 @@ def coverage_line(cov: Mapping[str, Any]) -> str:
             f"Checked {checked} of {eligible} production changes for interface breaks"
             " (the largest, and every one that edits a dependency manifest); the rest were not checked."
         )
+    if partial := cov.get("api_partial"):
+        line += f" In {partial} of them some files could not be compared."
     if failed := cov.get("structure_failed"):
         line += f" {failed} could not be read."
     return line
@@ -653,7 +675,10 @@ def measured_breaks(rows: Sequence[Mapping[str, Any]], depth: str) -> str:
             f" or changed so that code calling {'it' if n == 1 else 'them'} directly may stop"
             f" working {cites}. Anyone who builds on this code should check before upgrading."
         )
-    return "\n".join(f"- {_fact_text(r)} [{r['change_id']}]" for r in sure[:FACT_ROWS])
+    lines = [f"- {_fact_text(r)} [{r['change_id']}]" for r in sure[:FACT_ROWS]]
+    if len(sure) > FACT_ROWS:
+        lines.append(f"- and {len(sure) - FACT_ROWS} more, listed with the briefing")
+    return "\n".join(lines)
 
 
 def _breaks_hold(body: str, rows: Sequence[Mapping[str, Any]]) -> bool:
@@ -663,8 +688,11 @@ def _breaks_hold(body: str, rows: Sequence[Mapping[str, Any]]) -> bool:
     sure = {r["change_id"] for r in rows if certainty(r) == MEASURED}
     cited = {m.group(1) for m in _CITATION.finditer(body)}
     if not sure:
-        return not cited
-    return cited <= sure and sure <= cited and NOTHING_BREAKS.lower() not in body.lower()
+        # Nothing measured: the only true body is the one that says so.
+        # Ceiling: with measured rows, a body citing exactly them is kept
+        # even if its words understate them; the rows always render beside it.
+        return body.strip() == NOTHING_BREAKS
+    return cited == sure and NOTHING_BREAKS.lower() not in body.lower()
 
 
 def shape_line(shape: Mapping[str, Any]) -> str:
@@ -672,7 +700,8 @@ def shape_line(shape: Mapping[str, Any]) -> str:
     files = shape.get("files") or {}
     parts = [
         f"{files.get('added', 0)} new files",
-        f"{len(shape.get('dependencies') or [])} dependency changes",
+        *(f"{files[k]} {k}" for k in ("removed", "renamed") if files.get(k)),
+        f"{shape.get('dependencies_total', len(shape.get('dependencies') or []))} dependency changes",
         f"{shape.get('links_total', 0)} new links between parts of the code",
     ]
     if (
@@ -692,6 +721,7 @@ def hold_prose(
     depth: str = "technical",
     cov: Mapping[str, Any] | None = None,
     shape: Mapping[str, Any] | None = None,
+    structural: set[str] | None = None,
 ) -> str | None:
     """The model's briefing held to the facts, or ``None`` when it is not a briefing.
 
@@ -701,21 +731,30 @@ def hold_prose(
     agree with the measured *breaking* rows (:func:`_breaks_hold`); otherwise,
     or when it is missing, the section is written from the rows. A line saying
     how much was checked always follows it. At ``plain`` the "Shape of the
-    code" is the one measured line from *shape*, not the model's.
+    code" is the one measured line from *shape*, not the model's; at
+    ``technical`` the model's stands only when it cites changes with
+    structural facts (*structural*), else it is that line too.
     """
     if not text or not text.strip():
         return None
     text = text.strip()
     fenced = re.fullmatch(r"```(?:markdown|md)?\s*\n(.*?)\n```", text, re.DOTALL)
     text = (fenced.group(1) if fenced else text).strip()
-    if SHORT_VERSION.lower() not in text.lower():
+    # A briefing opens with its sections: not a JSON blob, not a refusal that
+    # quotes a heading, not a reply with headings and nothing under them.
+    if text[:1] in "{[" or not _filled(text, SHORT_VERSION) or not _filled(text, WHAT_CHANGED):
         return None
     text = text.replace(" — ", ", ").replace("—", ", ")
     text = _CITATION.sub(lambda m: m.group(0) if m.group(1) in known else "", text)
     parts = [p.rstrip() for p in _sections(text)]
     if depth == "plain":
         parts = [p for p in parts if not _is(p, SHAPE)]
+    elif shape is not None and structural is not None:
+        parts = [_held_shape(p, shape, structural) if _is(p, SHAPE) else p for p in parts]
+    # One "Might break for you": a second the model wrote is dropped, unchecked.
     breaks = next((i for i, p in enumerate(parts) if _is(p, MIGHT_BREAK)), None)
+    if breaks is not None:
+        parts = [p for i, p in enumerate(parts) if i == breaks or not _is(p, MIGHT_BREAK)]
     body = (
         parts[breaks].split("\n", 1)[1].strip()
         if breaks is not None and "\n" in parts[breaks]
@@ -736,6 +775,19 @@ def hold_prose(
     if depth == "plain" and shape is not None:
         parts.insert(breaks, f"{SHAPE}\n\n{shape_line(shape)}")
     return "\n\n".join(parts)
+
+
+def _held_shape(section: str, shape: Mapping[str, Any], structural: set[str]) -> str:
+    """The model's "Shape of the code" when it cites only changes with
+    structural facts, else the measured line."""
+    cited = {m.group(1) for m in _CITATION.finditer(section)}
+    return section if cited <= structural else f"{SHAPE}\n\n{shape_line(shape)}"
+
+
+def _structural_ids(facts: WindowFacts) -> set[str]:
+    return {
+        r["change_id"] for k in ("files", "dependencies", "links") for r in _fact_rows(facts, k)
+    }
 
 
 async def write_prose(provider: Any, text: str, depth: str) -> str | None:
@@ -793,9 +845,10 @@ def prose_wanted(repo_root: Path | str) -> bool:
 
 
 async def _read(
-    factory: Any, repo_id: str, root: Path, req: Request
+    factory: Any, repo_id: str, root: Path, req: Request, prose: bool = True
 ) -> tuple[Window | None, WindowFacts | None, str | None, str | None]:
-    """``(window, facts, key, kept prose)`` as stored now."""
+    """``(window, facts, key, kept prose)`` as stored now; without *prose*,
+    no key is worked out and no prose read."""
     from repowise.core.persistence.crud import get_change_briefing
     from repowise.core.persistence.database import get_session
 
@@ -805,7 +858,7 @@ async def _read(
             return None, None, None, None
         rows = await window_rows(session, repo_id, window)
         facts = await window_facts(session, repo_id, root, rows)
-        if not rows:
+        if not rows or not prose:
             return window, facts, None, None
         key = window_key(facts, req.depth)
         kept = await get_change_briefing(session, repo_id, key, req.depth, PROMPT_VERSION)
@@ -820,24 +873,30 @@ async def _complete(
     of changes the prose is about (``None`` without prose)."""
     from repowise.core.persistence.database import get_session
 
-    _, facts, key, kept = await _read(factory, repo_id, root, req)
+    _, facts, key, kept = await _read(factory, repo_id, root, req, prose)
     if facts is not None and facts.pending:
         async with get_session(factory) as session:
             await fill_shapes(session, repo_id, root, facts.pending)
-        _, facts, key, kept = await _read(factory, repo_id, root, req)
+        _, facts, key, kept = await _read(factory, repo_id, root, req, prose)
     if key is None or facts is None:
         return None
     if kept:
         return key, kept
-    if not prose or not _may_write(facts, root, key):
+    if not prose or not _may_write(repo_id, facts, root, key):
         return None
-    text = await _write_and_keep(factory, repo_id, root, req, facts, key)
+    try:
+        text = await _write_and_keep(factory, repo_id, root, req, facts, key)
+    except Exception:
+        # Any failure waits out the retry like a failed call: polling it must
+        # not start a task per request and read "writing" for ever.
+        _failed(repo_id, key)
+        raise
     if text is None:
-        _failed(key)
+        _failed(repo_id, key)
     return (key, text) if text else None
 
 
-def _may_write(facts: WindowFacts, root: Path, key: str) -> bool:
+def _may_write(repo_id: str, facts: WindowFacts, root: Path, key: str) -> bool:
     """Whether to call the model now. Prose written before the structure is
     read would say nothing breaks, and be kept; nothing is spent or written
     beside a running index; prose written while change summaries are still
@@ -845,14 +904,15 @@ def _may_write(facts: WindowFacts, root: Path, key: str) -> bool:
     failed call waits out :data:`RETRY_SECONDS`."""
     if facts.pending or not prose_wanted(root) or _held(root):
         return False
-    return not _cooling(key)
+    return not _cooling(repo_id, key)
 
 
 def _held(root: Path) -> bool:
     """An index or a change-summary run is under way: prose waits for both."""
+    from repowise.core.changes.summary_job import just_started
     from repowise.core.update_lock import read_change_summary_lock
 
-    if _index_running(root):
+    if _index_running(root) or just_started(root):
         return True
     try:
         return read_change_summary_lock(root) is not None
@@ -860,17 +920,19 @@ def _held(root: Path) -> bool:
         return False
 
 
-def _cooling(key: str | None) -> bool:
+def _cooling(repo_id: str, key: str | None) -> bool:
     """Whether the model call for *key* failed within :data:`RETRY_SECONDS`."""
-    return key is not None and time.monotonic() - _FAILED.get(key, -RETRY_SECONDS) < RETRY_SECONDS
+    if key is None:
+        return False
+    return time.monotonic() - _FAILED.get((repo_id, key), -RETRY_SECONDS) < RETRY_SECONDS
 
 
-def _failed(key: str) -> None:
+def _failed(repo_id: str, key: str) -> None:
     """Remember a failed call for *key*, forgetting ones past their wait so the map stays small."""
     now = time.monotonic()
     for k in [k for k, t in _FAILED.items() if now - t >= RETRY_SECONDS]:
         del _FAILED[k]
-    _FAILED[key] = now
+    _FAILED[(repo_id, key)] = now
 
 
 async def _write_and_keep(
@@ -886,16 +948,20 @@ async def _write_and_keep(
     if provider is None:
         return None
     ranked = rank_components(facts.changes, facts.component_of)
+    text = material(facts, ranked, req.depth, await notice_excerpts(root, facts))
     with provider._cost_tracker.record_as(OPERATION):
-        text = material(facts, ranked, req.depth, await notice_excerpts(root, facts))
-    raw = await write_prose(provider, text, req.depth)
+        raw = await write_prose(provider, text, req.depth)
+    # Citable: the window's changes the material lists by id (a title quoting
+    # "[pr-99]" makes no change citable that is not in the window).
+    window = {r.change_id for r in facts.rows}
     held = hold_prose(
         raw,
-        {m.group(1) for m in _CITATION.finditer(text)},
+        {m.group(1) for m in _CITATION.finditer(text)} & window,
         break_rows(facts),
         depth=req.depth,
         cov=coverage(facts),
         shape=_shape(facts),
+        structural=_structural_ids(facts),
     )
     if held is None:
         if raw:
@@ -916,6 +982,8 @@ async def _write_and_keep(
                 provider=str(getattr(provider, "provider_name", "") or ""),
                 model=str(getattr(provider, "model_name", "") or ""),
             )
+    with contextlib.suppress(Exception):  # its own session: a failed drop never loses the prose
+        async with get_session(factory) as session:
             await _drop_old(session, repo_id)
     return text
 
@@ -944,7 +1012,7 @@ async def _drop_old(session: Any, repo_id: str) -> None:
 
 #: When the model call for a briefing key last failed; it is not tried again for
 #: :data:`RETRY_SECONDS`, so a reader polling a failing briefing does not pay per poll.
-_FAILED: dict[str, float] = {}
+_FAILED: dict[tuple[str, str], float] = {}
 RETRY_SECONDS = 600.0
 
 
@@ -1024,16 +1092,18 @@ async def briefing(
     serving it sends nothing to a model, and it is still about these changes.
     """
     root = Path(repo_root)
-    window, facts, key, kept = await _read(factory, repo_id, root, req)
+    window, facts, key, kept = await _read(factory, repo_id, root, req, prose)
     if facts is None:
         return None
     if not prose:
         kept = None
     wanted = prose and bool(facts.rows) and prose_wanted(root)
     # A key waiting out a failed call starts no task: polling it would read "writing" for ever.
-    task = _start(factory, repo_id, root, req, facts, wanted and not kept and not _cooling(key))
+    task = _start(
+        factory, repo_id, root, req, facts, wanted and not kept and not _cooling(repo_id, key)
+    )
     if task is not None and await _waited(task, wait):
-        window, facts, key, kept = await _read(factory, repo_id, root, req)
+        window, facts, key, kept = await _read(factory, repo_id, root, req, prose)
         kept = (kept or _prose_for(task, key)) if prose else None
     if window is None or facts is None:  # the changes were dropped meanwhile
         return None
@@ -1067,9 +1137,15 @@ def _start(
     when nothing is left to do."""
     if not facts.rows or not (facts.pending or prose):
         return None
-    # Structure-only work and prose work are separate tasks: an agent's
-    # structure read must not end up holding a reader's prose back.
-    key = (*_key(repo_id, req)[:3], req.depth if prose else "")
+    # Structure-only work (an agent's view) joins any task already reading this
+    # window, so it never reads the same shapes twice; it never waits on prose
+    # it then throws away, since it reads the briefing again once structure is kept.
+    window = _key(repo_id, req)[:3]
+    if not prose:
+        running = [t for k, t in _TASKS.items() if k[:3] == window and not t.done()]
+        if running and running[0].get_loop() is asyncio.get_running_loop():
+            return running[0]
+    key = (*window, req.depth if prose else "")
     return _task(key, lambda: _complete(factory, repo_id, root, req, prose))
 
 

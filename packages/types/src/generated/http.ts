@@ -526,6 +526,7 @@ export interface BriefingCoverage {
   summaries: number;
   api_eligible?: number;
   api_checked?: number;
+  api_partial?: number;
   complete?: boolean;
 }
 
@@ -542,6 +543,7 @@ export interface BriefingShape {
   files_added: Record<string, unknown>[];
   dependencies: Record<string, unknown>[];
   links: Record<string, unknown>[];
+  dependencies_total?: number;
   links_total?: number;
 }
 

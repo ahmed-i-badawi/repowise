@@ -682,14 +682,19 @@ def _briefing_change(ch: dict[str, Any]) -> dict[str, Any]:
 
 def _briefing_break(row: dict[str, Any]) -> dict[str, Any]:
     # ``symbol_id`` (path::Class::method) is the exact target, so path and symbol go.
-    keys = ("change_id", "component", "symbol_id", "change", "certainty", "reason")
-    return {k: row[k] for k in keys if row.get(k) is not None}
+    keys = ("change_id", "component", "symbol_id", "change", "reason")
+    out = {k: row[k] for k in keys if row.get(k) is not None}
+    # Measured is the norm; only the exception is said, so the default stays small.
+    if row.get("certainty") == "uncertain":
+        out["uncertain"] = True
+    return out
 
 
 def _briefing_coverage(cov: dict[str, Any]) -> dict[str, Any]:
     """How much of the window was checked; pending and failed only when some are."""
     out = {k: cov[k] for k in ("api_checked", "api_eligible", "complete")}
-    out.update({k: cov[k] for k in ("structure_pending", "structure_failed") if cov.get(k)})
+    keys = ("api_partial", "structure_pending", "structure_failed")
+    out.update({k: cov[k] for k in keys if cov.get(k)})
     return out
 
 
@@ -721,7 +726,8 @@ async def overview_briefing(session_factory: Any, repository: Any) -> dict[str, 
             {
                 "component": t["component"],
                 "root": t["root"],
-                "signals": t["signals"],
+                # The counts behind the rank; a zero says nothing an absent key does not.
+                "signals": {k: v for k, v in t["signals"].items() if v},
                 "changes": [_briefing_change(c) for c in t["changes"][:BRIEFING_THEME_CHANGES]],
             }
             for t in full["themes"][:BRIEFING_THEMES]
