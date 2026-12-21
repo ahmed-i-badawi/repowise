@@ -794,10 +794,10 @@ def _place(parts: list[str], section: str) -> int:
 
 
 def _held_shape(section: str, shape: Mapping[str, Any], structural: set[str]) -> str:
-    """The model's "Shape of the code" when it cites only changes with
-    structural facts, else the measured line."""
+    """The model's "Shape of the code" when it cites changes, all of them with
+    structural facts, else the measured line: an uncited claim ties to nothing."""
     cited = {m.group(1) for m in _CITATION.finditer(section)}
-    return section if cited <= structural else f"{SHAPE}\n\n{shape_line(shape)}"
+    return section if cited and cited <= structural else f"{SHAPE}\n\n{shape_line(shape)}"
 
 
 def _structural_ids(facts: WindowFacts) -> set[str]:
@@ -1153,15 +1153,10 @@ def _start(
     when nothing is left to do."""
     if not facts.rows or not (facts.pending or prose):
         return None
-    # Structure-only work (an agent's view) joins any task already reading this
-    # window, so it never reads the same shapes twice; it never waits on prose
-    # it then throws away, since it reads the briefing again once structure is kept.
-    window = _key(repo_id, req)[:3]
-    if not prose:
-        running = [t for k, t in _TASKS.items() if k[:3] == window and not t.done()]
-        if running and running[0].get_loop() is asyncio.get_running_loop():
-            return running[0]
-    key = (*window, req.depth if prose else "")
+    # Structure-only work (an agent's view) is its own task, shared by agents:
+    # it must never wait on a reader's model call whose prose it throws away.
+    # Ceiling: while both run, it and a prose task read the same shapes.
+    key = (*_key(repo_id, req)[:3], req.depth if prose else "")
     return _task(key, lambda: _complete(factory, repo_id, root, req, prose))
 
 

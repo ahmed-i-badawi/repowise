@@ -514,6 +514,8 @@ def test_held_prose_closes_the_remaining_gaps():
     tech = f"## What is different now\n- a b c\n\n## The short version\n- x\n\n{br.SHAPE}\n\nA new auth layer [pr-9]."
     held = br.hold_prose(tech, {"pr-9"}, shape=shape, structural={"pr-7"})
     assert "auth layer" not in held and "1 new files, 2 removed" in held
+    uncited = br.hold_prose(tech.replace(" [pr-9]", ""), set(), shape=shape, structural={"pr-7"})
+    assert "auth layer" not in uncited  # an uncited claim ties to no measured fact
     kept = br.hold_prose(tech.replace("pr-9", "pr-7"), {"pr-7"}, shape=shape, structural={"pr-7"})
     assert "A new auth layer [pr-7]." in kept
 
@@ -596,3 +598,22 @@ def test_a_summary_run_just_spawned_counts_as_running(tmp_path, monkeypatch):
     assert not summary_job.just_started(tmp_path)
     assert summary_job.start(tmp_path, "r")
     assert summary_job.just_started(tmp_path) and br._held(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_view_never_waits_on_a_readers_model_call(seeded, monkeypatch):
+    import asyncio
+
+    factory, repo_id, root, _newest = seeded
+    monkeypatch.setattr(br, "prose_wanted", lambda _root: False)
+    await br.briefing(factory, repo_id, root, br.Request(), wait=None)  # structure kept
+    never = asyncio.get_running_loop().create_future()
+    br._TASKS[(repo_id, "7d", "", "technical")] = asyncio.ensure_future(never)
+    try:
+        got = await br.briefing(
+            factory, repo_id, root, br.Request(depth="technical"), wait=5, prose=False
+        )
+        assert got["coverage"]["structure_pending"] == 0  # answered, not stuck on the prose task
+    finally:
+        never.cancel()
+        br._TASKS.clear()
